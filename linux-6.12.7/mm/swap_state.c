@@ -23,6 +23,11 @@
 #include <linux/swap_slots.h>
 #include <linux/huge_mm.h>
 #include <linux/shmem_fs.h>
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+/* We need the "current" macro to access the tid from "task_struct" */
+#include <linux/sched.h>
+#include <linux/cpumask.h>
+#endif
 #include "internal.h"
 #include "swap.h"
 
@@ -63,6 +68,20 @@ static bool enable_vma_readahead __read_mostly = true;
 	(atomic_long_read(&(vma)->swap_readahead_info) ? : 4)
 
 static atomic_t swapin_readahead_hits = ATOMIC_INIT(4);
+static int readahead_blk_queue_exp __read_mostly = SWAP_RA_ORDER_CEILING;
+
+static DEFINE_SPINLOCK(swap_ra_info_lock);
+
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+/*
+ * Reclamation threshold: number of new per-thread entries between two
+ * reclamation passes. Tunable via /sys/kernel/mm/swap/pt_ra_reclaim_threshold.
+ */
+static int pt_ra_reclaim_threshold __read_mostly = 24;
+#define COLD_MARK 		XA_MARK_1
+static bool enable_per_thread_readahead __read_mostly = true;
+static struct xarray xa_swap_ra_infos;
+#endif
 
 void show_swap_cache_info(void)
 {
@@ -340,6 +359,118 @@ static inline bool swap_use_vma_readahead(void)
 	return READ_ONCE(enable_vma_readahead) && !atomic_read(&nr_rotate_swap);
 }
 
+static inline int swap_get_ra_blk_queue_exp(void)
+{
+	return READ_ONCE(readahead_blk_queue_exp);
+}
+
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+static inline bool swap_use_per_thread_readahead(void)
+{
+	return READ_ONCE(enable_per_thread_readahead);
+}
+
+static inline void update_xa_swap_ra_info(struct vm_area_struct *vma, const unsigned long addr,
+		const bool ra)
+{
+	static atomic_t cleanup_counter = ATOMIC_INIT(0);
+	void *entry;
+	unsigned long ra_val, new_ra_val;
+	unsigned int win, hits;
+	const unsigned long tid = current->pid;
+
+	xa_lock_irq(&xa_swap_ra_infos);
+	entry = xa_load(&xa_swap_ra_infos, tid);
+
+	if (xa_is_value(entry)) {
+		__xa_clear_mark(&xa_swap_ra_infos, tid, COLD_MARK);
+		ra_val = xa_to_value(entry);
+	} else { 
+		/* We add a new entry to xa_swap_ra_infos */
+		atomic_inc(&cleanup_counter);
+		
+		/* We hijack vma.swap_readahead_info to count the threads per task*/
+		atomic_long_inc(&vma->swap_readahead_info);
+		/*if (atomic_long_read(&vma->swap_readahead_info))
+			atomic_long_inc(&vma->swap_readahead_info);
+		else
+			atomic_long_set(&vma->swap_readahead_info, 1);*/
+
+		/* Free cold entries */
+		if (atomic_read(&cleanup_counter) >=
+		    READ_ONCE(pt_ra_reclaim_threshold)) {
+			unsigned long index;
+			atomic_set(&cleanup_counter, 0);
+			xa_for_each_marked(&xa_swap_ra_infos, index, entry, COLD_MARK) {
+				if (!xa_is_value(entry))
+					continue;
+				__xa_erase(&xa_swap_ra_infos, index);
+				atomic_long_dec(&vma->swap_readahead_info);
+			}
+
+			xa_for_each(&xa_swap_ra_infos, index, entry) {
+				if (!xa_is_value(entry))
+					continue;
+				__xa_set_mark(&xa_swap_ra_infos, index, COLD_MARK);
+			}
+		}
+		/* Initial readahead hits is 4 to start up with a small window */
+		ra_val = 4;
+	}
+
+	win = SWAP_RA_WIN(ra_val);
+	hits = SWAP_RA_HITS(ra_val);
+	if (ra)
+		hits = min_t(int, hits + 1, SWAP_RA_HITS_MAX);
+	new_ra_val = SWAP_RA_VAL(addr, win, hits);
+
+	entry = __xa_store(&xa_swap_ra_infos, tid, xa_mk_value(new_ra_val),
+			GFP_KERNEL);
+	xa_unlock_irq(&xa_swap_ra_infos);
+	
+	if (xa_is_err(entry)) {
+		pr_info("xa is err");
+		atomic_long_dec(&vma->swap_readahead_info);
+	}
+}
+
+#else
+static inline bool swap_use_per_thread_readahead(void)
+{
+	return false;
+}
+#endif /* CONFIG_PER_THREAD_RA */
+
+static inline void __update_swap_ra_info(struct vm_area_struct *vma,
+		const unsigned long addr, const bool ra)
+{
+	unsigned long ra_val, new_ra_val, flags;
+	unsigned int win, hits;
+
+	spin_lock_irqsave(&swap_ra_info_lock, flags);
+	ra_val = GET_SWAP_RA_VAL(vma);
+
+	win = SWAP_RA_WIN(ra_val);
+	hits = SWAP_RA_HITS(ra_val);
+	if (ra)
+		hits = min_t(int, hits + 1, SWAP_RA_HITS_MAX);
+	new_ra_val = SWAP_RA_VAL(addr, win, hits);
+
+	atomic_long_set(&vma->swap_readahead_info, new_ra_val);
+	spin_unlock_irqrestore(&swap_ra_info_lock, flags);
+}
+
+static inline void update_swap_ra_info(struct vm_area_struct *vma,
+		const unsigned long addr, const bool ra)
+{
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+	if (swap_use_per_thread_readahead())
+		update_xa_swap_ra_info(vma, addr, ra);
+	else
+#endif
+		__update_swap_ra_info(vma, addr, ra);
+}
+
 /*
  * Lookup a swap entry in the swap cache. A found folio will be returned
  * unlocked and with its refcount incremented - we rely on the kernel
@@ -367,16 +498,7 @@ struct folio *swap_cache_get_folio(swp_entry_t entry,
 
 		readahead = folio_test_clear_readahead(folio);
 		if (vma && vma_ra) {
-			unsigned long ra_val;
-			int win, hits;
-
-			ra_val = GET_SWAP_RA_VAL(vma);
-			win = SWAP_RA_WIN(ra_val);
-			hits = SWAP_RA_HITS(ra_val);
-			if (readahead)
-				hits = min_t(int, hits + 1, SWAP_RA_HITS_MAX);
-			atomic_long_set(&vma->swap_readahead_info,
-					SWAP_RA_VAL(addr, win, hits));
+			update_swap_ra_info(vma, addr, readahead);
 		}
 
 		if (readahead) {
@@ -574,6 +696,46 @@ struct folio *read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 	return folio;
 }
 
+static unsigned int __swapin_nr_pages_pt(const unsigned long prev_offset,
+				      const unsigned long offset,
+				      int hits,
+				      const int max_pages,
+				      const int prev_win,
+				      const int threads)
+{
+	unsigned int pages, last_ra;
+	/* temporal adjecency */
+	if (offset <= (prev_offset + threads) 
+					&& offset >= (prev_offset - threads))
+	{
+		hits += 1;
+	}
+	unsigned int magic_number = 2;
+	pages = hits + magic_number;
+	if (pages == magic_number) {
+		/*
+		 * We can have no readahead hits to judge by: but must not get
+		 * stuck here forever, so check for an adjacent offset instead
+		 * (and don't even bother to check whether swap type is same).
+		 */
+		pages = 1;
+	} else {
+		unsigned int roundup = 4;
+		while (roundup < pages)
+			roundup <<= 1;
+		pages = roundup;
+	}
+	if (pages > max_pages)
+		pages = max_pages;
+
+	/* Don't shrink readahead too fast */
+	last_ra = prev_win / 2;
+	if (pages < last_ra)
+		pages = last_ra;
+
+	return pages;
+}
+
 static unsigned int __swapin_nr_pages(unsigned long prev_offset,
 				      unsigned long offset,
 				      int hits,
@@ -582,11 +744,13 @@ static unsigned int __swapin_nr_pages(unsigned long prev_offset,
 {
 	unsigned int pages, last_ra;
 
+
 	/*
 	 * This heuristic has been found to work well on both sequential and
 	 * random loads, swapping to hard disk or to SSD: please don't ask
 	 * what the "+ 2" means, it just happens to work well, that's all.
 	 */
+
 	pages = hits + 2;
 	if (pages == 2) {
 		/*
@@ -727,6 +891,10 @@ int init_swap_address_space(unsigned int type, unsigned long nr_pages)
 	nr_swapper_spaces[type] = nr;
 	swapper_spaces[type] = spaces;
 
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+	xa_init_flags(&xa_swap_ra_infos, XA_FLAGS_LOCK_IRQ);
+	WRITE_ONCE(readahead_blk_queue_exp, -1);
+#endif
 	return 0;
 }
 
@@ -740,6 +908,17 @@ void exit_swap_address_space(unsigned int type)
 	kvfree(spaces);
 	nr_swapper_spaces[type] = 0;
 	swapper_spaces[type] = NULL;
+
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+	void* entry;
+	unsigned long index;
+	xa_lock_irq(&xa_swap_ra_infos);
+	xa_for_each(&xa_swap_ra_infos, index, entry) {
+		__xa_erase(&xa_swap_ra_infos, index);
+		pr_info("Erased %lu", index);
+	}
+	xa_unlock_irq(&xa_swap_ra_infos);
+#endif
 }
 
 static int swap_vma_ra_win(struct vm_fault *vmf, unsigned long *start,
@@ -748,20 +927,52 @@ static int swap_vma_ra_win(struct vm_fault *vmf, unsigned long *start,
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long ra_val;
 	unsigned long faddr, prev_faddr, left, right;
-	unsigned int max_win, hits, prev_win, win;
+	unsigned int max_win, hits, prev_win, win, threads;
+	bool pt_ra = swap_use_per_thread_readahead();
+	void *entry;
+	unsigned long tid;
+	static unsigned long prev_offset;
 
 	max_win = 1 << min(READ_ONCE(page_cluster), SWAP_RA_ORDER_CEILING);
 	if (max_win == 1)
 		return 1;
 
 	faddr = vmf->address;
-	ra_val = GET_SWAP_RA_VAL(vma);
-	prev_faddr = SWAP_RA_ADDR(ra_val);
-	prev_win = SWAP_RA_WIN(ra_val);
-	hits = SWAP_RA_HITS(ra_val);
-	win = __swapin_nr_pages(PFN_DOWN(prev_faddr), PFN_DOWN(faddr), hits,
-				max_win, prev_win);
-	atomic_long_set(&vma->swap_readahead_info, SWAP_RA_VAL(faddr, win, 0));
+
+	if (pt_ra) {
+		tid = current->pid;
+		entry = xa_load(&xa_swap_ra_infos, tid);
+		if (xa_is_value(entry)) {
+			xa_clear_mark(&xa_swap_ra_infos, tid, COLD_MARK);
+			ra_val = xa_to_value(entry);
+			threads = GET_SWAP_RA_VAL(vma);
+			prev_faddr = SWAP_RA_ADDR(ra_val);
+			prev_win = SWAP_RA_WIN(ra_val);
+			hits = SWAP_RA_HITS(ra_val);
+			/* Check for increased spatial adjecency */
+			if (faddr <= prev_faddr + (PAGE_SIZE * threads) &&
+					faddr >= prev_faddr - (PAGE_SIZE * threads))
+						hits += 1;//ilog2(threads);
+			win = __swapin_nr_pages_pt(READ_ONCE(prev_offset), PFN_DOWN(faddr), hits,
+							max_win, prev_win, threads);
+			WRITE_ONCE(prev_offset, PFN_DOWN(faddr));
+			ra_val = SWAP_RA_VAL(faddr, win, 0);
+			xa_store(&xa_swap_ra_infos, tid, xa_mk_value(ra_val),
+					GFP_KERNEL);
+		} else /* We have no info to judge from */
+			return 1;
+	} else {
+		threads = 1;
+		ra_val = GET_SWAP_RA_VAL(vma);
+		prev_faddr = SWAP_RA_ADDR(ra_val);
+		prev_win = SWAP_RA_WIN(ra_val);
+		hits = SWAP_RA_HITS(ra_val);
+		win = __swapin_nr_pages(PFN_DOWN(prev_faddr), PFN_DOWN(faddr), hits,
+					max_win, prev_win);
+		atomic_long_set(&vma->swap_readahead_info, SWAP_RA_VAL(faddr,
+					win, 0));
+	}
+
 	if (win == 1)
 		return 1;
 
@@ -803,7 +1014,8 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
 	struct swap_iocb *splug = NULL;
 	struct folio *folio;
 	pte_t *pte = NULL, pentry;
-	int win;
+	int win, ra_blk_queue;
+	int count = 1;
 	unsigned long start, end, addr;
 	swp_entry_t entry;
 	pgoff_t ilx;
@@ -814,8 +1026,15 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
 		goto skip;
 
 	ilx = targ_ilx - PFN_DOWN(vmf->address - start);
-
-	blk_start_plug(&plug);
+	ra_blk_queue = swap_get_ra_blk_queue_exp();
+	
+	if (ra_blk_queue < 0)
+		ra_blk_queue = 3;	/* default: flush the plug every 8 pages */
+	
+	ra_blk_queue = 1 << ra_blk_queue;
+	
+	if (ra_blk_queue > 1)
+		blk_start_plug(&plug);
 	for (addr = start; addr < end; ilx++, addr += PAGE_SIZE) {
 		if (!pte++) {
 			pte = pte_offset_map(vmf->pmd, addr);
@@ -842,10 +1061,19 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
 			}
 		}
 		folio_put(folio);
+		if (ra_blk_queue > 1 && ra_blk_queue < win) {
+			/* Flush block device queue */
+			if ((count & (ra_blk_queue - 1)) == 0 && count < win) {
+				blk_finish_plug(&plug);
+				blk_start_plug(&plug);
+			}
+			count++;
+		}
 	}
 	if (pte)
 		pte_unmap(pte);
-	blk_finish_plug(&plug);
+	if (ra_blk_queue > 1)
+		blk_finish_plug(&plug);
 	swap_read_unplug(splug);
 	lru_add_drain();
 skip:
@@ -892,6 +1120,20 @@ static ssize_t vma_ra_enabled_show(struct kobject *kobj,
 	return sysfs_emit(buf, "%s\n",
 			  enable_vma_readahead ? "true" : "false");
 }
+static ssize_t blk_queue_ra_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n",
+			  readahead_blk_queue_exp);
+}
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+static ssize_t per_thread_ra_enabled_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n",
+			  enable_per_thread_readahead ? "true" : "false");
+}
+#endif
 static ssize_t vma_ra_enabled_store(struct kobject *kobj,
 				      struct kobj_attribute *attr,
 				      const char *buf, size_t count)
@@ -904,10 +1146,66 @@ static ssize_t vma_ra_enabled_store(struct kobject *kobj,
 
 	return count;
 }
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+static ssize_t per_thread_ra_enabled_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	ssize_t ret;
+
+	ret = kstrtobool(buf, &enable_per_thread_readahead);
+	if (ret)
+		return ret;
+
+	return count;
+}
+static ssize_t pt_ra_reclaim_threshold_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(pt_ra_reclaim_threshold));
+}
+static ssize_t pt_ra_reclaim_threshold_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	int val, ret;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
+	if (val < 1)
+		return -EINVAL;
+
+	WRITE_ONCE(pt_ra_reclaim_threshold, val);
+	return count;
+}
+#endif
+static ssize_t blk_queue_ra_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	ssize_t ret;
+
+	ret = kstrtoint(buf, 10, &readahead_blk_queue_exp);
+	if (ret)
+		return ret;
+
+	return count;
+}
 static struct kobj_attribute vma_ra_enabled_attr = __ATTR_RW(vma_ra_enabled);
+static struct kobj_attribute blk_queue_ra_attr = __ATTR_RW(blk_queue_ra);
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+static struct kobj_attribute per_thread_ra_enabled_attr = __ATTR_RW(per_thread_ra_enabled);
+static struct kobj_attribute pt_ra_reclaim_threshold_attr = __ATTR_RW(pt_ra_reclaim_threshold);
+#endif
 
 static struct attribute *swap_attrs[] = {
 	&vma_ra_enabled_attr.attr,
+	&blk_queue_ra_attr.attr,
+#ifdef CONFIG_SWAP_PER_THREAD_RA
+	&per_thread_ra_enabled_attr.attr,
+	&pt_ra_reclaim_threshold_attr.attr,
+#endif
 	NULL,
 };
 
