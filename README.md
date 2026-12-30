@@ -3,7 +3,7 @@
 Treat keeps swap read-ahead state per thread instead of per VMA. This artifact currently covers the
 GAPBS results (Fig. 10).
 
-This repository provides only the Treat kernel. For the baseline, build an unmodified **Linux 6.12.7**
+This repository provides the Treat kernel. For the baseline, build an unmodified **Linux 6.12.7**
 from kernel.org. 
 
 **Requirements:** an NVMe swap device, cgroup v2, `numactl`, cgroup-tools (cgcreate, cgexec). Paper setup: 2× Xeon Silver 4410Y
@@ -11,7 +11,7 @@ from kernel.org.
 
 ## Getting Started Instructions
 
-1. Build and install vanilla 6.12.7, Leap (`comparison/`) and the Treat kernel (`linux-6.12.7/`) with the **same `.config`**.
+1. Build and install vanilla 6.12.7, Leap (you can find it in `comparison/`) and the Treat kernel (`linux-6.12.7/`) with the **same `.config`**.
 2. Enable Treat (Treat kernel only):
 
 | Setting | Value |
